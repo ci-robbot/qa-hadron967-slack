@@ -10,6 +10,7 @@ jobs:
   k_pr_opened:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         status:
         - 200
@@ -56,6 +57,7 @@ jobs:
   k_pr_failed:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         status:
         - 200
@@ -100,6 +102,7 @@ jobs:
   k_release_failed:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         status:
         - 200
@@ -139,6 +142,7 @@ jobs:
   k_no_pr:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         status:
         - 200
@@ -183,6 +187,7 @@ jobs:
   c_missing_late:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         status:
         - 200
@@ -225,6 +230,7 @@ jobs:
   c_missing_in_grace:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         status:
         - 200
@@ -266,6 +272,7 @@ jobs:
   c_published:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         status:
         - 200
@@ -308,6 +315,7 @@ jobs:
   c_script_broke:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         status:
         - 200
