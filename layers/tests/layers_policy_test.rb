@@ -1,0 +1,302 @@
+# frozen_string_literal: true
+
+# Checks that keep the layers directory and its workflows honest: the parts
+# nothing would turn red on its own. Ported from the workflow policy test of
+# kairos-io/hadron-layers (.github/workflows/build_test.sh), for the checks that
+# still apply here, and extended with the ones that keep the layers out of the
+# Hadron build.
+#
+#   ruby layers/tests/layers_policy_test.rb
+#
+# It reads YAML and HCL text only: no docker, no network. The shell sources
+# of the bump manifests are run, with their downloads stubbed out.
+
+require "minitest/autorun"
+require "open3"
+require "tmpdir"
+require "yaml"
+
+class LayersPolicyTest < Minitest::Test
+  REPO = File.expand_path("../..", __dir__)
+  LAYERS = File.join(REPO, "layers")
+  BAKE = File.read(File.join(LAYERS, "docker-bake.hcl"))
+  WORKFLOWS = File.join(REPO, ".github", "workflows")
+
+  def workflow(name)
+    YAML.safe_load_file(File.join(WORKFLOWS, name), aliases: true)
+  end
+
+  # YAML reads the `on:` key as true.
+  def triggers(name)
+    w = workflow(name)
+    w["on"] || w[true]
+  end
+
+  def layer_dirs
+    Dir.glob(File.join(LAYERS, "*/Dockerfile")).map { |f| File.basename(File.dirname(f)) }.sort
+  end
+
+  # name => body of every `target "name" { ... }` block, up to the first line
+  # that is a lone closing brace.
+  def targets
+    BAKE.scan(/^target "([^"]+)" \{\n(.*?)^\}/m).to_h
+  end
+
+  def kernel_layers
+    block = BAKE[/^variable "KERNEL_LAYERS" \{\n(.*?)^\}/m, 1] or flunk "no KERNEL_LAYERS variable in docker-bake.hcl"
+    names = block.scan(/^\s+([a-z0-9-]+)\s*=/).flatten - ["default"]
+    refute_empty names, "read no layer out of KERNEL_LAYERS. The file was reshaped; teach this test the new shape."
+    names
+  end
+
+  # ---- The layers stay out of the Hadron build.
+
+  def test_dockerignore_drops_the_layers_directory
+    lines = File.readlines(File.join(REPO, ".dockerignore"), chomp: true)
+    assert_includes lines, "layers/", ".dockerignore must drop layers/ so a layer change never reaches the Hadron build context"
+    refute(lines.any? { |l| l.start_with?("!layers") }, ".dockerignore must not let any part of layers/ back in")
+  end
+
+  def test_hadron_dockerfile_reads_nothing_from_layers
+    refute_match(%r{^\s*(COPY|ADD)\s[^\n]*\blayers/}, File.read(File.join(REPO, "Dockerfile")))
+  end
+
+  def test_layers_workflow_runs_only_for_layer_changes
+    on = triggers("layers.yml")
+    want = ["layers/**", ".github/workflows/layers.yml"]
+    assert_equal want, on.dig("pull_request", "paths")
+    assert_equal want, on.dig("push", "paths")
+  end
+
+  # The Hadron autobumper runs updatecli.d at the root and the layers one runs
+  # layers/updatecli.d. Neither may pick up the other's manifests.
+  def test_autobumpers_do_not_overlap
+    hadron = File.read(File.join(WORKFLOWS, "autobumper.yml"))
+    refute_match(%r{layers/}, hadron)
+    layers = File.read(File.join(WORKFLOWS, "layers-autobumper.yml"))
+    assert_includes layers, 'Dir.glob("layers/updatecli.d/*.yaml")'
+    assert_empty Dir.glob(File.join(REPO, "updatecli.d", "**", "layers*"))
+  end
+
+  # ---- Kernels come from kernels.yaml alone.
+
+  def test_bake_file_pins_no_kernel
+    assert_match(/^variable "KERNELS" \{\n  default = \[\]\n\}/, BAKE,
+                 "KERNELS in docker-bake.hcl must stay empty: layers/kernels.yaml is the one list")
+  end
+
+  # KERNEL_LAYERS is the one place a layer is marked kernel-dependent. A layer
+  # named there must have a target built once per kernel of its range, with
+  # the exact kernel in its labels and tags; a target that does so must be
+  # named there.
+  def test_kernel_layers_are_built_per_kernel
+    kernel_layers.each do |layer|
+      body = targets.fetch(layer) { flunk "KERNEL_LAYERS names #{layer} but docker-bake.hcl has no target for it" }
+      ["matrix     = { k = kernels_for(\"#{layer}\") }", "name       = kernel_target(\"#{layer}\", k)",
+       "kernel_labels(k)", "tags      = kernel_tags(\"#{layer}\", k)", "KERNEL_VERSION           = k.version"].each do |want|
+        assert_includes body, want, "layer '#{layer}' is in KERNEL_LAYERS but its target lacks: #{want}"
+      end
+    end
+    BAKE.scan(/kernels_for\("([^"]+)"\)/).flatten.uniq.each do |layer|
+      assert_includes kernel_layers, layer, "target '#{layer}' builds per kernel but is not in KERNEL_LAYERS"
+    end
+  end
+
+  # ---- A kernel module that is published loads where it is meant to.
+
+  # A module that builds is not a module that loads. Each kernel build is
+  # booted on the Hadron release it is for (scripts/kernel-load-test), so its
+  # target has to hand the Dockerfile that release and the test scripts.
+  def test_kernel_layers_are_load_tested_on_their_hadron_release
+    kernel_layers.each do |layer|
+      body = targets.fetch(layer)
+      ["HADRON_VERSION           = k.hadron", 'kernel-load-test = "scripts/kernel-load-test"'].each do |want|
+        assert_includes body, want, "kernel-module layer '#{layer}' is not load tested: its target lacks #{want}"
+      end
+      dockerfile = File.read(File.join(LAYERS, layer, "Dockerfile"))
+      assert_match(/^RUN sh boot\.sh "\$\{TARGETARCH\}" /, dockerfile, "#{layer}/Dockerfile does not boot the module")
+      assert_match(%r{^COPY --from=load-test /load-test/result }, dockerfile,
+                   "the test stage of #{layer}/Dockerfile must depend on the load test, or the test target skips it")
+    end
+  end
+
+  # A Hadron kernel under Secure Boot loads only modules signed with the key
+  # it trusts, so each kernel build signs with the key it is given and its
+  # build tree keeps the kernel's own signing settings.
+  def test_kernel_layers_sign_their_modules
+    kernel_layers.each do |layer|
+      assert_includes targets.fetch(layer), "MODULE_SIGNING_CERT_FPR  = MODULE_SIGNING_CERT_FPR",
+                      "kernel-module layer '#{layer}' does not get the signing key fingerprint"
+      dockerfile = File.read(File.join(LAYERS, layer, "Dockerfile"))
+      assert_includes dockerfile, "--mount=type=secret,id=module-signing-key", "#{layer}/Dockerfile does not read the signing key"
+      refute_match(/--disable\s+MODULE_SIG/, dockerfile, "#{layer}/Dockerfile must not switch module signing off")
+    end
+  end
+
+  # The kernel source comes from the image Hadron republishes it as, checked
+  # there, and not from kernel.org at build time.
+  def test_kernel_layers_take_the_kernel_source_from_hadron_sources
+    kernel_layers.each do |layer|
+      dockerfile = File.read(File.join(LAYERS, layer, "Dockerfile"))
+      assert_includes dockerfile, "FROM ${SOURCES_REPO}/linux:${KERNEL_VERSION} AS linux-download"
+      refute_match(/kernel\.org/, dockerfile.gsub(/^\s*#.*$/, ""), "#{layer}/Dockerfile downloads from kernel.org")
+    end
+  end
+
+  # Outside a pull request a kernel build is published, so it must be signed
+  # with the release key and never with the public CI key.
+  def test_published_kernel_builds_need_the_release_key
+    build = workflow("layers.yml").dig("jobs", "build")
+    assert_equal "${{ github.event_name != 'pull_request' && matrix.kernel != '' && 'module-signing' || '' }}", build["environment"]
+    select = build["steps"].find { |s| s["uses"] == "./.github/actions/module-signing-key" }
+    refute_nil select, "the build job of layers.yml does not select a module signing key"
+    assert_equal "matrix.kernel != ''", select["if"]
+    assert_equal "${{ github.event_name != 'pull_request' }}", select.dig("with", "required")
+    assert_equal "${{ github.event_name != 'pull_request' && secrets.MODULE_SIGNING_KEY || '' }}", select.dig("with", "key")
+    bakes = build["steps"].select { |s| s["uses"].to_s.start_with?("docker/bake-action@") }
+    assert_equal 2, bakes.length
+    bakes.each do |step|
+      assert_equal "${{ steps.modsign.outputs.fingerprint }}", step.dig("env", "MODULE_SIGNING_CERT_FPR"), step["name"]
+      assert_includes step.dig("with", "set"), "*.secrets=id=module-signing-key,src={0}", step["name"]
+    end
+  end
+
+  # ---- Somebody is told when the layers of a release need a person.
+
+  # The kernel job posts the pull request it opened, the coverage job posts
+  # when the layers are late, and each posts when it fails. The webhook goes
+  # to those two steps and to nothing else in the layers workflows, and a post
+  # that does not get through is a warning.
+  def test_release_workflow_tells_slack
+    jobs = workflow("layers-release.yml")["jobs"]
+    kernel = jobs.dig("kernel", "steps")
+    open = kernel.find { |s| s["id"] == "pr" }
+    refute_nil open, "no step with the id pr opens the pull request"
+    assert_includes open["run"], 'echo "url=${url}" >> "$GITHUB_OUTPUT"'
+    assert_equal "Tell Slack", kernel.last["name"]
+    assert_equal "${{ failure() || steps.pr.outputs.url != '' }}", kernel.last["if"]
+    assert_equal "${{ steps.pr.outputs.url }}", kernel.last.dig("env", "PR_URL")
+
+    coverage = jobs.dig("coverage", "steps")
+    check = coverage.find { |s| s["id"] == "check" }
+    refute_nil check, "no step with the id check runs the coverage script"
+    assert_includes check["run"], "scripts/release-coverage.rb"
+    assert_equal "Tell Slack", coverage.last["name"]
+    assert_equal "failure()", coverage.last["if"]
+    assert_equal "${{ steps.check.outputs.slack_text }}", coverage.last.dig("env", "MISSING")
+
+    posting = []
+    %w[layers.yml layers-release.yml layers-autobumper.yml].each do |name|
+      refute workflow(name).fetch("env", {}).key?("SLACK_RELEASE_WEBHOOK"), "#{name} gives the webhook to every job"
+      workflow(name)["jobs"].each do |id, job|
+        refute job.fetch("env", {}).key?("SLACK_RELEASE_WEBHOOK"), "#{name} #{id} gives the webhook to every step"
+        job.fetch("steps", []).each do |step|
+          next unless step.fetch("env", {}).key?("SLACK_RELEASE_WEBHOOK")
+
+          posting << "#{name} #{id}"
+          assert_equal "Tell Slack", step["name"], "#{name} #{id}"
+          assert_equal "${{ secrets.SLACK_RELEASE_WEBHOOK }}", step.dig("env", "SLACK_RELEASE_WEBHOOK")
+          assert_includes step["run"], "if ! curl -fsS -X POST", "#{name} #{id}: a failed post would fail the job"
+          assert_includes step["run"], 'if [ -z "${SLACK_RELEASE_WEBHOOK:-}" ]; then', "#{name} #{id}"
+        end
+      end
+    end
+    assert_equal ["layers-release.yml kernel", "layers-release.yml coverage"], posting
+  end
+
+  # ---- The bump manifests.
+
+  def manifests
+    Dir.glob(File.join(LAYERS, "updatecli.d", "*.yaml")).sort.to_h { |f| [File.basename(f, ".yaml"), YAML.safe_load_file(f)] }
+  end
+
+  # updatecli takes what a shell source prints as the new value. A source that
+  # prints something after a failed download, the checksum of an empty file
+  # say, writes it into the Dockerfile. Run each one with git, curl and wget
+  # replaced by stubs that fail: it has to fail too, and print nothing.
+  def test_shell_sources_fail_when_the_download_fails
+    Dir.mktmpdir("layers-policy") do |bin|
+      %w[git curl wget].each do |tool|
+        File.write(File.join(bin, tool), "#!/bin/sh\nexit 1\n")
+        File.chmod(0o755, File.join(bin, tool))
+      end
+      count = 0
+      manifests.each do |name, manifest|
+        manifest.fetch("sources", {}).each do |source, definition|
+          next unless definition["kind"] == "shell"
+
+          command = definition.dig("spec", "command").gsub(/\{\{[^}]*\}\}/, "0.0.0")
+          out, status = Open3.capture2({ "PATH" => "#{bin}:#{ENV.fetch("PATH")}" }, "sh", "-c", command, err: File::NULL)
+          count += 1
+          refute status.success?, "updatecli.d/#{name}.yaml source #{source} exits 0 when its download fails"
+          assert_empty out, "updatecli.d/#{name}.yaml source #{source} prints a value when its download fails"
+        end
+      end
+      assert_operator count, :>=, 3, "found #{count} shell sources in layers/updatecli.d, expected the zfs and drbd ones at least"
+    end
+  end
+
+  # A Dockerfile that pins FOO_SHA256 next to FOO_VERSION fails its build when
+  # only the version is bumped, so a manifest that bumps one bumps the other.
+  def test_a_bumped_version_takes_its_checksum_along
+    manifests.each do |name, manifest|
+      targets = manifest.fetch("targets", {}).values.select { |t| t["kind"] == "dockerfile" }
+      targets.each do |target|
+        matcher = target.dig("spec", "instruction", "matcher").to_s
+        next unless matcher.end_with?("_VERSION")
+
+        file = target.dig("spec", "file")
+        checksum = matcher.sub(/_VERSION\z/, "_SHA256")
+        next unless File.read(File.join(LAYERS, file)).match?(/^ARG #{checksum}=/)
+
+        assert(targets.any? { |t| t.dig("spec", "file") == file && t.dig("spec", "instruction", "matcher") == checksum },
+               "updatecli.d/#{name}.yaml bumps #{matcher} in #{file} but not #{checksum}, so the bump cannot build")
+      end
+    end
+  end
+
+  # ---- The bake file describes every layer, and describes it right.
+
+  def test_every_layer_directory_has_a_target
+    assert_equal layer_dirs, targets.keys.sort
+  end
+
+  # The toolchain image and the base image are the same Hadron release.
+  def test_one_hadron_version_for_toolchain_and_base
+    refute_match(/^variable "HADRON_TOOLCHAIN_VERSION"/, BAKE)
+    BAKE.scan(/^\s*HADRON_TOOLCHAIN_VERSION\s*=\s*(\S+)\s*$/).flatten.each do |value|
+      assert_includes %w[HADRON_VERSION k.hadron], value,
+                      "HADRON_TOOLCHAIN_VERSION must come from HADRON_VERSION, or from k.hadron in a kernel-module layer"
+    end
+  end
+
+  # tailscale is the one layer whose builder image is not a bake variable, so
+  # its base.name label can fall behind its FROM (kairos-io/kairos#5407).
+  def test_tailscale_label_matches_its_builder
+    builder = File.read(File.join(LAYERS, "tailscale/Dockerfile"))[/^FROM golang:([^ @\n]+)/, 1]
+    label = targets.fetch("tailscale")[/"org\.opencontainers\.image\.base\.name"\s*=\s*"[^"]*golang:([^"@]+)"/, 1]
+    refute_nil builder, "no FROM golang: in tailscale/Dockerfile"
+    refute_nil label, "no golang base.name label on the tailscale target"
+    assert_equal builder, label, "tailscale/Dockerfile builds on golang:#{builder} but the bake label says golang:#{label}"
+  end
+
+  # `official` is a promise that something bumps the layer: it must have a
+  # manifest in layers/updatecli.d, which layers-autobumper.yml runs.
+  def test_official_layers_have_a_manifest
+    targets.each do |name, body|
+      support = body[/common_labels\("[^"]*",\s*"[^"]*",\s*"([^"]*)"\)/, 1] ||
+                body[/"io\.kairos\.hadron\.layer\.support"\s*=\s*"([^"]*)"/, 1]
+      assert_includes %w[official community], support, "layer '#{name}' must declare support official or community"
+      next unless support == "official"
+
+      assert File.file?(File.join(LAYERS, "updatecli.d", "#{name}.yaml")),
+             "layer '#{name}' is official but has no layers/updatecli.d/#{name}.yaml, so nothing bumps it"
+    end
+  end
+
+  def test_status_labels_are_known
+    BAKE.scan(/"io\.kairos\.hadron\.layer\.status"\s*=\s*"([^"]*)"/).flatten.each do |status|
+      assert_includes %w[stable beta alpha], status
+    end
+  end
+end
