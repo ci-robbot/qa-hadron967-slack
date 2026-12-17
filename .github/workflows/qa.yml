@@ -1,0 +1,350 @@
+name: qa967
+'on':
+  workflow_dispatch: {}
+  push:
+    branches:
+    - main
+permissions:
+  contents: read
+jobs:
+  k_pr_opened:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        status:
+        - 200
+        - 500
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Start fake webhook receiver
+      run: 'python3 .qa/receiver.py ${{ matrix.status }} &
+
+        sleep 2
+
+        '
+    - name: Read the release kernel (stand-in)
+      id: release
+      run: 'echo "tag=v0.8.2" >> "$GITHUB_OUTPUT"
+
+        echo "kernel=7.3.9" >> "$GITHUB_OUTPUT"
+
+        '
+    - name: Open a pull request (stand-in)
+      id: pr
+      run: 'url=https://github.com/kairos-io/hadron/pull/999
+
+        echo "$url"
+
+        echo "url=${url}" >> "$GITHUB_OUTPUT"
+
+        '
+    - name: Tell Slack
+      if: ${{ failure() || steps.pr.outputs.url != '' }}
+      env:
+        SLACK_RELEASE_WEBHOOK: ${{ secrets.SLACK_RELEASE_WEBHOOK }}
+        TAG: ${{ steps.release.outputs.tag }}
+        KERNEL: ${{ steps.release.outputs.kernel }}
+        PR_URL: ${{ steps.pr.outputs.url }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: "if [ -n \"${PR_URL}\" ]; then\n  text=\"Hadron \\`${TAG}\\` ships kernel ${KERNEL}. This pull request builds the drbd and zfs layers for it: approve and merge it to publish them.\"\n  url=\"${PR_URL}\"\nelse\n  text=\"The job that adds the kernel of a Hadron release to the layers failed. It opened no pull request.\"\n  url=\"${RUN_URL}\"\nfi\nif [ -z \"${SLACK_RELEASE_WEBHOOK:-}\" ]; then\n  echo \"::warning::${text} ${url}\"\n  exit 0\nfi\nif ! curl -fsS -X POST -H 'Content-Type: application/json' \\\n  --data \"$(jq -n --arg t \"${text}\" --arg u \"${url}\" '{text:$t,url:$u}')\" \\\n  \"${SLACK_RELEASE_WEBHOOK}\"; then\n  echo \"::warning::Slack post failed: ${text} ${url}\"\nfi\n"
+    - name: Verify received posts
+      if: always()
+      run: python3 .qa/verify.py 'pr'
+  k_pr_failed:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        status:
+        - 200
+        - 500
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Start fake webhook receiver
+      run: 'python3 .qa/receiver.py ${{ matrix.status }} &
+
+        sleep 2
+
+        '
+    - name: Read the release kernel (stand-in)
+      id: release
+      run: 'echo "tag=v0.8.2" >> "$GITHUB_OUTPUT"
+
+        echo "kernel=7.3.9" >> "$GITHUB_OUTPUT"
+
+        '
+    - name: Open a pull request (stand-in, gh fails)
+      id: pr
+      run: 'url=$(false)
+
+        echo "url=${url}" >> "$GITHUB_OUTPUT"
+
+        '
+    - name: Tell Slack
+      if: ${{ failure() || steps.pr.outputs.url != '' }}
+      env:
+        SLACK_RELEASE_WEBHOOK: ${{ secrets.SLACK_RELEASE_WEBHOOK }}
+        TAG: ${{ steps.release.outputs.tag }}
+        KERNEL: ${{ steps.release.outputs.kernel }}
+        PR_URL: ${{ steps.pr.outputs.url }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: "if [ -n \"${PR_URL}\" ]; then\n  text=\"Hadron \\`${TAG}\\` ships kernel ${KERNEL}. This pull request builds the drbd and zfs layers for it: approve and merge it to publish them.\"\n  url=\"${PR_URL}\"\nelse\n  text=\"The job that adds the kernel of a Hadron release to the layers failed. It opened no pull request.\"\n  url=\"${RUN_URL}\"\nfi\nif [ -z \"${SLACK_RELEASE_WEBHOOK:-}\" ]; then\n  echo \"::warning::${text} ${url}\"\n  exit 0\nfi\nif ! curl -fsS -X POST -H 'Content-Type: application/json' \\\n  --data \"$(jq -n --arg t \"${text}\" --arg u \"${url}\" '{text:$t,url:$u}')\" \\\n  \"${SLACK_RELEASE_WEBHOOK}\"; then\n  echo \"::warning::Slack post failed: ${text} ${url}\"\nfi\n"
+    - name: Verify received posts
+      if: always()
+      run: python3 .qa/verify.py 'kfail'
+  k_release_failed:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        status:
+        - 200
+        - 500
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Start fake webhook receiver
+      run: 'python3 .qa/receiver.py ${{ matrix.status }} &
+
+        sleep 2
+
+        '
+    - name: Read the release kernel (stand-in)
+      id: release
+      run: 'echo "tag=v0.8.2" >> "$GITHUB_OUTPUT"
+
+        echo "kernel=7.3.9" >> "$GITHUB_OUTPUT"
+
+        exit 1
+
+        '
+    - name: Tell Slack
+      if: ${{ failure() || steps.pr.outputs.url != '' }}
+      env:
+        SLACK_RELEASE_WEBHOOK: ${{ secrets.SLACK_RELEASE_WEBHOOK }}
+        TAG: ${{ steps.release.outputs.tag }}
+        KERNEL: ${{ steps.release.outputs.kernel }}
+        PR_URL: ${{ steps.pr.outputs.url }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: "if [ -n \"${PR_URL}\" ]; then\n  text=\"Hadron \\`${TAG}\\` ships kernel ${KERNEL}. This pull request builds the drbd and zfs layers for it: approve and merge it to publish them.\"\n  url=\"${PR_URL}\"\nelse\n  text=\"The job that adds the kernel of a Hadron release to the layers failed. It opened no pull request.\"\n  url=\"${RUN_URL}\"\nfi\nif [ -z \"${SLACK_RELEASE_WEBHOOK:-}\" ]; then\n  echo \"::warning::${text} ${url}\"\n  exit 0\nfi\nif ! curl -fsS -X POST -H 'Content-Type: application/json' \\\n  --data \"$(jq -n --arg t \"${text}\" --arg u \"${url}\" '{text:$t,url:$u}')\" \\\n  \"${SLACK_RELEASE_WEBHOOK}\"; then\n  echo \"::warning::Slack post failed: ${text} ${url}\"\nfi\n"
+    - name: Verify received posts
+      if: always()
+      run: python3 .qa/verify.py 'kfail'
+  k_no_pr:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        status:
+        - 200
+        - 500
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Start fake webhook receiver
+      run: 'python3 .qa/receiver.py ${{ matrix.status }} &
+
+        sleep 2
+
+        '
+    - name: Read the release kernel (stand-in)
+      id: release
+      run: 'echo "tag=v0.8.2" >> "$GITHUB_OUTPUT"
+
+        echo "kernel=7.3.9" >> "$GITHUB_OUTPUT"
+
+        '
+    - name: Open a pull request (stand-in, branch exists)
+      id: pr
+      run: 'echo "branch layers-kernel-7.3.9 exists, its pull request was already opened"
+
+        exit 0
+
+        '
+    - name: Tell Slack
+      if: ${{ failure() || steps.pr.outputs.url != '' }}
+      env:
+        SLACK_RELEASE_WEBHOOK: ${{ secrets.SLACK_RELEASE_WEBHOOK }}
+        TAG: ${{ steps.release.outputs.tag }}
+        KERNEL: ${{ steps.release.outputs.kernel }}
+        PR_URL: ${{ steps.pr.outputs.url }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: "if [ -n \"${PR_URL}\" ]; then\n  text=\"Hadron \\`${TAG}\\` ships kernel ${KERNEL}. This pull request builds the drbd and zfs layers for it: approve and merge it to publish them.\"\n  url=\"${PR_URL}\"\nelse\n  text=\"The job that adds the kernel of a Hadron release to the layers failed. It opened no pull request.\"\n  url=\"${RUN_URL}\"\nfi\nif [ -z \"${SLACK_RELEASE_WEBHOOK:-}\" ]; then\n  echo \"::warning::${text} ${url}\"\n  exit 0\nfi\nif ! curl -fsS -X POST -H 'Content-Type: application/json' \\\n  --data \"$(jq -n --arg t \"${text}\" --arg u \"${url}\" '{text:$t,url:$u}')\" \\\n  \"${SLACK_RELEASE_WEBHOOK}\"; then\n  echo \"::warning::Slack post failed: ${text} ${url}\"\nfi\n"
+    - name: Verify received posts
+      if: always()
+      run: python3 .qa/verify.py 'none'
+  c_missing_late:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        status:
+        - 200
+        - 500
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+    - name: Start fake webhook receiver
+      run: 'python3 .qa/receiver.py ${{ matrix.status }} &
+
+        sleep 2
+
+        '
+    - name: Check the published layers
+      id: check
+      working-directory: layers
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        TAG: v0.9.0
+        KERNEL: 7.3.99
+        GRACE_HOURS: '0'
+      run: ruby scripts/release-coverage.rb "$TAG" "$KERNEL"
+    - name: Tell Slack
+      if: failure()
+      env:
+        SLACK_RELEASE_WEBHOOK: ${{ secrets.SLACK_RELEASE_WEBHOOK }}
+        TAG: v0.9.0
+        KERNEL: 7.3.99
+        MISSING: ${{ steps.check.outputs.slack_text }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: "if [ -n \"${MISSING}\" ]; then\n  text=\"${MISSING}\"\n  url=\"${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/pulls?q=is%3Apr+head%3Alayers-kernel-${KERNEL}\"\nelse\n  text=\"The check of the kernel-module layers for Hadron \\`${TAG}\\` failed before it could tell if they are published.\"\n  url=\"${RUN_URL}\"\nfi\nif [ -z \"${SLACK_RELEASE_WEBHOOK:-}\" ]; then\n  echo \"::warning::${text} ${url}\"\n  exit 0\nfi\nif ! curl -fsS -X POST -H 'Content-Type: application/json' \\\n  --data \"$(jq -n --arg t \"${text}\" --arg u \"${url}\" '{text:$t,url:$u}')\" \\\n  \"${SLACK_RELEASE_WEBHOOK}\"; then\n  echo \"::warning::Slack post failed: ${text} ${url}\"\nfi\n"
+    - name: Verify received posts
+      if: always()
+      run: python3 .qa/verify.py 'cmissing'
+  c_missing_in_grace:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        status:
+        - 200
+        - 500
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+    - name: Start fake webhook receiver
+      run: 'python3 .qa/receiver.py ${{ matrix.status }} &
+
+        sleep 2
+
+        '
+    - name: Check the published layers
+      id: check
+      working-directory: layers
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        TAG: v0.9.0
+        KERNEL: 7.3.99
+      run: ruby scripts/release-coverage.rb "$TAG" "$KERNEL"
+    - name: Tell Slack
+      if: failure()
+      env:
+        SLACK_RELEASE_WEBHOOK: ${{ secrets.SLACK_RELEASE_WEBHOOK }}
+        TAG: v0.9.0
+        KERNEL: 7.3.99
+        MISSING: ${{ steps.check.outputs.slack_text }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: "if [ -n \"${MISSING}\" ]; then\n  text=\"${MISSING}\"\n  url=\"${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/pulls?q=is%3Apr+head%3Alayers-kernel-${KERNEL}\"\nelse\n  text=\"The check of the kernel-module layers for Hadron \\`${TAG}\\` failed before it could tell if they are published.\"\n  url=\"${RUN_URL}\"\nfi\nif [ -z \"${SLACK_RELEASE_WEBHOOK:-}\" ]; then\n  echo \"::warning::${text} ${url}\"\n  exit 0\nfi\nif ! curl -fsS -X POST -H 'Content-Type: application/json' \\\n  --data \"$(jq -n --arg t \"${text}\" --arg u \"${url}\" '{text:$t,url:$u}')\" \\\n  \"${SLACK_RELEASE_WEBHOOK}\"; then\n  echo \"::warning::Slack post failed: ${text} ${url}\"\nfi\n"
+    - name: Verify received posts
+      if: always()
+      run: python3 .qa/verify.py 'none'
+  c_published:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        status:
+        - 200
+        - 500
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+    - name: Start fake webhook receiver
+      run: 'python3 .qa/receiver.py ${{ matrix.status }} &
+
+        sleep 2
+
+        '
+    - name: Check the published layers
+      id: check
+      working-directory: layers
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        TAG: v0.9.0
+        KERNEL: 7.3.8
+        GRACE_HOURS: '0'
+      run: ruby scripts/release-coverage.rb "$TAG" "$KERNEL"
+    - name: Tell Slack
+      if: failure()
+      env:
+        SLACK_RELEASE_WEBHOOK: ${{ secrets.SLACK_RELEASE_WEBHOOK }}
+        TAG: v0.9.0
+        KERNEL: 7.3.8
+        MISSING: ${{ steps.check.outputs.slack_text }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: "if [ -n \"${MISSING}\" ]; then\n  text=\"${MISSING}\"\n  url=\"${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/pulls?q=is%3Apr+head%3Alayers-kernel-${KERNEL}\"\nelse\n  text=\"The check of the kernel-module layers for Hadron \\`${TAG}\\` failed before it could tell if they are published.\"\n  url=\"${RUN_URL}\"\nfi\nif [ -z \"${SLACK_RELEASE_WEBHOOK:-}\" ]; then\n  echo \"::warning::${text} ${url}\"\n  exit 0\nfi\nif ! curl -fsS -X POST -H 'Content-Type: application/json' \\\n  --data \"$(jq -n --arg t \"${text}\" --arg u \"${url}\" '{text:$t,url:$u}')\" \\\n  \"${SLACK_RELEASE_WEBHOOK}\"; then\n  echo \"::warning::Slack post failed: ${text} ${url}\"\nfi\n"
+    - name: Verify received posts
+      if: always()
+      run: python3 .qa/verify.py 'none'
+  c_script_broke:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        status:
+        - 200
+        - 500
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+    - name: Start fake webhook receiver
+      run: 'python3 .qa/receiver.py ${{ matrix.status }} &
+
+        sleep 2
+
+        '
+    - name: Check the published layers
+      id: check
+      working-directory: layers
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        TAG: v0.9.9
+        KERNEL: 7.3.99
+        GRACE_HOURS: '0'
+      run: ruby scripts/release-coverage.rb "$TAG" "$KERNEL"
+    - name: Tell Slack
+      if: failure()
+      env:
+        SLACK_RELEASE_WEBHOOK: ${{ secrets.SLACK_RELEASE_WEBHOOK }}
+        TAG: v0.9.9
+        KERNEL: 7.3.99
+        MISSING: ${{ steps.check.outputs.slack_text }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: "if [ -n \"${MISSING}\" ]; then\n  text=\"${MISSING}\"\n  url=\"${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/pulls?q=is%3Apr+head%3Alayers-kernel-${KERNEL}\"\nelse\n  text=\"The check of the kernel-module layers for Hadron \\`${TAG}\\` failed before it could tell if they are published.\"\n  url=\"${RUN_URL}\"\nfi\nif [ -z \"${SLACK_RELEASE_WEBHOOK:-}\" ]; then\n  echo \"::warning::${text} ${url}\"\n  exit 0\nfi\nif ! curl -fsS -X POST -H 'Content-Type: application/json' \\\n  --data \"$(jq -n --arg t \"${text}\" --arg u \"${url}\" '{text:$t,url:$u}')\" \\\n  \"${SLACK_RELEASE_WEBHOOK}\"; then\n  echo \"::warning::Slack post failed: ${text} ${url}\"\nfi\n"
+    - name: Verify received posts
+      if: always()
+      run: python3 .qa/verify.py 'cfail'
+
